@@ -584,7 +584,8 @@ class UploadMethods:
             use_cache: type = None,
             key: bytes = None,
             iv: bytes = None,
-            progress_callback: 'hints.ProgressCallback' = None) -> 'types.TypeInputFile':
+            progress_callback: 'hints.ProgressCallback' = None,
+            streamed: bool = False) -> 'types.TypeInputFile':
         """
         Uploads a file to Telegram's servers, without sending it.
 
@@ -616,7 +617,8 @@ class UploadMethods:
                 automatically if not specified.
 
                 If the file size can't be determined beforehand, the entire
-                file will be read in-memory to find out how large it is.
+                file will be read in-memory to find out how large it is
+                (unless ``streamed=True`` is used).
 
             file_name (`str`, optional):
                 The file name which will be used on the resulting InputFile.
@@ -645,10 +647,19 @@ class UploadMethods:
                 within a file (e.g. ``2.5`` means it has sent 50% of the third
                 file, because it's between 2 and 3).
 
+                When ``streamed=True``, the total size is unknown so the
+                second argument will be ``None``.
+
+            streamed (`bool`, optional):
+                If `True`, upload the file without knowing its size in advance.
+                The file must be a readable stream, bytes, or a file path.
+                The upload uses :tl:`InputFileBig` and cannot be used for photos.
+
         Returns
-            :tl:`InputFileBig` if the file size is larger than 10MB,
+            :tl:`InputFileBig` if the file size is larger than 10MB or when
+            ``streamed=True``, otherwise
             `InputSizedFile <telethon.tl.custom.inputsizedfile.InputSizedFile>`
-            (subclass of :tl:`InputFile`) otherwise.
+            (subclass of :tl:`InputFile`).
 
         Example
             .. code-block:: python
@@ -665,9 +676,21 @@ class UploadMethods:
                 file = await client.upload_file('song.ogg')
                 await client.send_file(chat, file)                   # sends as song
                 await client.send_file(chat, file, voice_note=True)  # sends as voice note
+
+                file = await client.upload_file(stream, streamed=True, file_name='video.mp4')
         """
         if isinstance(file, (types.InputFile, types.InputFileBig)):
             return file  # Already uploaded
+
+        if streamed:
+            return await self._upload_file_streamed(
+                file,
+                part_size_kb=part_size_kb,
+                file_name=file_name,
+                key=key,
+                iv=iv,
+                progress_callback=progress_callback,
+            )
 
         pos = 0
         async with helpers._FileStream(file, file_size=file_size) as stream:
@@ -759,6 +782,113 @@ class UploadMethods:
             return custom.InputSizedFile(
                 file_id, part_count, file_name, md5=hash_md5, size=file_size
             )
+
+    async def _upload_file_streamed(
+            self: 'TelegramClient',
+            file: 'hints.FileLike',
+            *,
+            part_size_kb: float = None,
+            file_name: str = None,
+            key: bytes = None,
+            iv: bytes = None,
+            progress_callback: 'hints.ProgressCallback' = None) -> 'types.TypeInputFile':
+        close_stream = False
+        stream = None
+        name = None
+
+        if isinstance(file, pathlib.Path):
+            file = str(file.absolute())
+
+        if isinstance(file, str):
+            name = os.path.basename(file)
+            stream = open(file, 'rb')
+            close_stream = True
+        elif isinstance(file, bytes):
+            stream = io.BytesIO(file)
+            close_stream = True
+        elif callable(getattr(file, 'read', None)):
+            stream = file
+            name = getattr(file, 'name', None)
+        else:
+            raise TypeError(
+                'For streamed=True, file must be a path, bytes, or a readable '
+                'stream (object with a read method)')
+
+        try:
+            if not part_size_kb:
+                part_size_kb = 512
+
+            if part_size_kb > 512:
+                raise ValueError('The part size must be less or equal to 512KB')
+
+            part_size = int(part_size_kb * 1024)
+            if part_size <= 0 or part_size % 1024 != 0:
+                raise ValueError(
+                    'The part size must be evenly divisible by 1024')
+            if 512 * 1024 % part_size != 0:
+                raise ValueError(
+                    'The part size must evenly divide 512KB')
+
+            file_id = helpers.generate_random_long()
+            if not file_name:
+                file_name = name or str(file_id)
+
+            async def read_part():
+                chunks = []
+                size = 0
+                while size < part_size:
+                    chunk = await helpers._maybe_await(stream.read(part_size - size))
+                    if not isinstance(chunk, bytes):
+                        raise TypeError(
+                            'file descriptor returned {}, not bytes (you must '
+                            'open the file in bytes mode)'.format(type(chunk)))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                return b''.join(chunks)
+
+            part = await read_part()
+            if not part:
+                raise ValueError('Cannot upload an empty stream')
+
+            part_index = 0
+            sent_size = 0
+
+            while True:
+                next_part = await read_part()
+                is_last = not next_part
+
+                upload_part = part
+                if key and iv:
+                    upload_part = AES.encrypt_ige(upload_part, key, iv)
+
+                total_parts = part_index + 1 if is_last else -1
+                request = functions.upload.SaveBigFilePartRequest(
+                    file_id, part_index, total_parts, upload_part)
+
+                if not await self(request):
+                    raise RuntimeError(
+                        'Failed to upload file part {}.'.format(part_index))
+
+                sent_size += len(part)
+                if progress_callback:
+                    await helpers._maybe_await(
+                        progress_callback(sent_size, None))
+
+                if is_last:
+                    break
+
+                part = next_part
+                part_index += 1
+
+            return types.InputFileBig(file_id, part_index + 1, file_name)
+
+        finally:
+            if close_stream and stream is not None:
+                close = getattr(stream, 'close', None)
+                if close:
+                    await helpers._maybe_await(close())
 
     # endregion
 
