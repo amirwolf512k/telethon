@@ -23,7 +23,7 @@ jobs:
       - name: Initialize Go Module (if needed)
         run: go mod init Chand-api || true
 
-      - name: Update Telethon + Telegram Desktop data
+      - name: Update Telethon + Telegram Desktop + WebK data
         run: |
           # --- remove Telethon submodule if exists ---
           git submodule deinit -f Telethon || true
@@ -39,28 +39,43 @@ jobs:
           VERSION=$(curl -s https://raw.githubusercontent.com/telegramdesktop/tdesktop/dev/Telegram/SourceFiles/core/version.h \
             | sed -n 's/.*AppVersionStr = "\(.*\)".*/\1/p')
 
-          echo "Detected version: $VERSION"
+          echo "Detected Desktop version: $VERSION"
 
           # --- create tdesktop.py ---
           mkdir -p telethon/tl
           echo "VERSION=\"$VERSION\"" > telethon/tl/tdesktop.py
 
-          # --- ensure import in __init__.py ---
+          # --- get WebK version ---
+          WEBK_VERSION=$(curl -s https://raw.githubusercontent.com/morethanwords/tweb/master/.env \
+            | sed -n 's/^VITE_VERSION=\(.*\)/\1/p')
+
+          if [ -z "$WEBK_VERSION" ]; then WEBK_VERSION="2.3"; fi
+
+          APP_VERSION="${WEBK_VERSION} K"
+
+          # --- get latest Chrome stable ---
+          CHROME=$(curl -s https://raw.githubusercontent.com/GoogleChromeLabs/chrome-for-testing/main/data/last-known-good-versions.json \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['channels']['Stable']['version'])")
+
+          echo "Detected WebK: | APP_VERSION=$APP_VERSION | Chrome=$CHROME"
+
+          # --- create webk.py ---
+          echo "APP_VERSION = \"$APP_VERSION\"" >> telethon/tl/webk.py
+          echo "CHROME_UA = \"Chrome/${CHROME} Safari/537.36\"" >> telethon/tl/webk.py
+          echo "DEVICE_MODEL = \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME} Safari/537.36\"" >> telethon/tl/webk.py
+          # --- ensure imports in __init__.py ---
           INIT_FILE="telethon/tl/__init__.py"
           touch $INIT_FILE
           grep -qxF "from . import tdesktop" $INIT_FILE || echo "from . import tdesktop" >> $INIT_FILE
+          grep -qxF "from . import webk" $INIT_FILE || echo "from . import webk" >> $INIT_FILE
 
           # --- download api.tl ---
           mkdir -p telethon_generator/data
-          curl -s \
-            https://raw.githubusercontent.com/telegramdesktop/tdesktop/dev/Telegram/SourceFiles/mtproto/scheme/api.tl \
-            -o telethon_generator/data/api.tl
+          curl -s https://raw.githubusercontent.com/telegramdesktop/tdesktop/dev/Telegram/SourceFiles/mtproto/scheme/api.tl -o telethon_generator/data/api.tl
+
           # --- extra file ---
           cd telethon
-          wget -q https://raw.githubusercontent.com/amirwolf5122/data/newmm1/fast.py
-          #curl -s \
-          #  https://raw.githubusercontent.com/amirwolf512k/telethon/main/a.py \
-          #  -o client/messages.py
+          wget -q https://raw.githubusercontent.com/amirwolf5122/data/newmm1/fast.py || true
       - name: Commit and Push Changes
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
