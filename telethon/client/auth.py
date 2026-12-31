@@ -337,7 +337,7 @@ class AuthMethods:
             # May raise PhoneCodeEmptyError, PhoneCodeExpiredError,
             # PhoneCodeHashEmptyError or PhoneCodeInvalidError.
             request = functions.auth.SignInRequest(
-                phone, phone_code_hash, str(code)
+                phone, phone_code_hash, phone_code=str(code)
             )
         elif password:
             pwd = await self(functions.account.GetPasswordRequest())
